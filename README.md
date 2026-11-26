@@ -2,6 +2,8 @@
 
 **An agentic RAG system that retrieves, generates, and verifies code against a live codebase.**
 
+**Live demo:** [Hugging Face Space](https://huggingface.co/spaces/Victorine07/reposage) (ZeroGPU; it may take a minute to wake up)
+
 RepoSage is built over [`empyrical`](https://github.com/stefan-jansen/empyrical-reloaded), a Python library for financial risk metrics (Sharpe ratio, max drawdown, alpha/beta, etc.). Given a natural-language query, it retrieves relevant source functions, generates a grounded answer or code snippet, executes that code in a sandbox, and self-corrects on failure — all orchestrated through a stateful LangGraph agent.
 
 ![Python](https://img.shields.io/badge/Python-3.11-blue)
@@ -23,7 +25,7 @@ FastAPI  (/query endpoint)
     v
 LangGraph Agent
     |-- retrieve_node   hybrid search (dense + BM25) -> cross-encoder rerank
-    |-- generate_node   Gemini / Claude LLM with retrieved context
+    |-- generate_node   Gemini 2.5 Flash with retrieved context
     |-- execute_node    intent detection -> sandbox execution -> pass/fail
     |-- decide          success or retry (max 2 attempts)
     |
@@ -33,16 +35,30 @@ JSON response  (answer, execution_result, retrieved chunks)
 
 **Retrieval pipeline:** AST-parsed function-level chunks (122 functions indexed) -> BAAI/bge-small-en-v1.5 dense embeddings stored in Qdrant Cloud -> hybrid search merging dense (top-20) and BM25 (top-20) via Reciprocal Rank Fusion -> cross-encoder reranking (ms-marco-MiniLM-L-6-v2) -> top-5 chunks passed to the LLM.
 
-**Execution loop:** for code queries, generated snippets run in a subprocess sandbox with a 5-second timeout. On failure, the error is fed back to the LLM for a bounded self-correction loop (max 2 retries).
+**Execution loop:** for code queries (detected from the query's leading verb: write, compute, calculate, show, ...), the generated snippet runs in a separate Python subprocess with a 5-second timeout. On failure, the error is fed back to the LLM for a bounded self-correction loop (max 2 retries).
 
 ---
 
 ## Evaluation Results
 
-Evaluated on a 15-query held-out test set (7 code generation, 4 explanation, 4 edge case). LLM-as-judge scoring using Gemini 2.5 Flash (temperature=0.0) across three dimensions.
+Evaluated on a 15-query hand-written test set: 7 code generation, 4 explanation, 4 edge case. Retrieval and answer quality are scored by an LLM judge (Gemini 2.5 Flash, temperature 0). Per-query outputs, scores and judge reasoning are in [`eval/results.json`](eval/results.json); reproduce with `python -m eval.run_eval`.
 
-| Metric | Score |
-|---|---|
+| Metric | Score | Definition |
+|---|---|---|
+| Code Pass@1 | **83.3%** (5/6) | executed snippets that run without error on the first attempt |
+| Code success after self-correction | **100%** (6/6) | run after the error-feedback retry loop (the 1 failure was fixed in 1 retry) |
+| Queries resolved without a retry | 93.3% (14/15) | all query types; non-code queries are not executed |
+| Context Recall (judge) | 0.92 | retrieved chunks contain what the ground truth needs |
+| Faithfulness (judge) | 0.88 | answer is grounded in the retrieved chunks |
+| Answer Correctness (judge) | 1.00 | answer matches the ground-truth statement |
+
+**What the failure shows:** the one first-attempt failure ("compute excess returns over a risk-free rate") was a **retrieval miss** (context recall 0.0): the relevant helper wasn't in the top-5 chunks, so the first snippet failed. The execution error fed back to the LLM let it fix the code on the next attempt. That is the case the self-correction loop is built for.
+
+Of the 7 code-generation queries, 6 were executed. The seventh ("How do I compute the annual return…?") starts with "How", so the intent heuristic treated it as an explanation and skipped execution (see Limitations).
+
+**Caveats:** 15 queries is a small, hand-written set. The judge is the same model family as the generator, which can inflate judge scores (answer correctness is at ceiling). Code success means "runs without error", not "returns the numerically correct value"; checking outputs against reference values is the next step.
+
+---|---|
 | Pass@1 (code generation) | **93.33%** (14/15) |
 | Context Recall | 0.92 |
 | Faithfulness | 0.88 |
@@ -61,10 +77,12 @@ Pass@1 measures whether generated code executes successfully on the first attemp
 | Retrieval | Dense + BM25 + RRF | Handles both semantic and exact-match queries |
 | Reranking | CrossEncoder ms-marco-MiniLM-L-6-v2 | Bi-encoder recall + cross-encoder precision |
 | Orchestration | LangGraph StateGraph | Stateful cycles needed for the retry loop |
-| LLM | Gemini 2.5 Flash / Claude | Swappable via LangChain interface |
+| LLM | Gemini 2.5 Flash | Fast and cheap; swappable through the LangChain chat-model interface |
 | Chunking | Python `ast` module | Function-level semantic units, not fixed windows |
-| Execution | `subprocess` + `tempfile` | Sandboxed, timeout-bounded, no eval() |
+| Execution | `subprocess` + `tempfile` | Separate process, timeout-bounded, no `eval()` |
 | API | FastAPI + uvicorn | Auto-docs, Pydantic validation, async-ready |
+| Tool access | MCP server (3 tools) | Lets MCP clients (e.g. Claude Desktop) search, execute and ask RepoSage |
+| UI | Streamlit (local), Gradio (HF Space) | Simple front ends over the same agent |
 | Deployment | Docker + Docker Compose | Reproducible environment, cloud-portable |
 
 ---
@@ -83,6 +101,8 @@ reposage/
                 test_set.py         15-query gold test set
   api/          main.py             FastAPI app, /query and /health endpoints
                 models.py           Pydantic request/response models
+  reposage_mcp/ server.py           MCP server: search_empyrical, execute_snippet, ask_reposage
+  ui/           app.py              Streamlit front end (calls the API)
   Dockerfile
   docker-compose.yml
   requirements.txt
@@ -101,9 +121,10 @@ reposage/
 | 4 | Sandbox execution + self-correction loop | Done |
 | 5 | LLM-as-judge evaluation harness | Done |
 | 6 | FastAPI REST endpoint + Docker | Done |
-| 7 | MCP server (Model Context Protocol) | In progress |
-| 8 | Streamlit UI + HuggingFace Spaces deployment | Planned |
-| 9 | DPO alignment on execution feedback | Planned |
+| 7 | MCP server (Model Context Protocol) | Done |
+| 8 | Streamlit UI + Hugging Face Spaces deployment (Gradio) | Done |
+| 9 | Output-correctness checks against reference values | Planned |
+| 10 | DPO alignment on execution feedback | Planned |
 
 ---
 
@@ -125,6 +146,15 @@ Or with Docker:
 docker compose up --build
 # open http://localhost:8000/docs
 ```
+
+---
+
+## Limitations
+
+- **Execution isolation:** generated code runs in a separate process with a timeout, but without filesystem or network isolation. For untrusted users it should run in a container or a dedicated sandbox (e.g. gVisor, Firecracker).
+- **Code-intent detection** is a leading-verb heuristic, so a code request phrased as a question ("How do I compute ...?") is not executed.
+- **One small library** (122 functions). Retrieval over large multi-package codebases would need repository-level context (call graphs, imports).
+- **Small evaluation set** with an LLM judge (see caveats above).
 
 ---
 
